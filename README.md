@@ -442,6 +442,7 @@ Optional flags (both transports):
 | `--proxy <URL>` | HTTP/SOCKS5 proxy |
 | `--user-agent <UA>` | Custom User-Agent string |
 | `--stealth` | Enable anti-detection mode |
+| `--upload-dir <DIR>` | Directory `browser_upload_file` may read from (or `OBSCURA_UPLOAD_DIR`); uploads are disabled without it |
 
 ### Claude Desktop config
 
@@ -472,6 +473,7 @@ Optional flags (both transports):
 | `browser_network_requests` | List network requests made by the current page |
 | `browser_console_messages` | Return console messages logged by the page |
 | `browser_close` | Close the page and reset browser state |
+| `browser_upload_file` | Attach local files to an `<input type=file>` (`selector` or `ref`, `paths`); requires `--upload-dir` |
 
 ## Integrations
 

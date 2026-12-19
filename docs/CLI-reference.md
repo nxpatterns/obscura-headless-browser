@@ -105,10 +105,13 @@ Run obscura as an MCP server.
     --port <PORT>            HTTP port (default 3000)
     --proxy <URL>            HTTP or SOCKS5 proxy
     --user-agent <UA>        Override the User-Agent
+    --upload-dir <DIR>       Directory browser_upload_file may read from (default: uploads disabled)
     --stealth                Consistent browser fingerprint + tracker blocking (global)
     --allow-private-network  Permit loopback / RFC1918 / link-local
 -v, --verbose                Enable info logging
 ```
+
+`--upload-dir` falls back to `OBSCURA_UPLOAD_DIR`. Without either, `browser_upload_file` returns an error instead of reading local files.
 
 `--host` only applies with `--http`. The default `127.0.0.1` keeps the server loopback-only; set `0.0.0.0` to bind all interfaces (for example a Docker Compose sidecar) and pair it with `OBSCURA_MCP_ALLOWED_ORIGINS`.
 

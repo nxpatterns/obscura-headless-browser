@@ -92,6 +92,14 @@ Comma-separated `Origin` allowlist for the HTTP MCP transport (`obscura mcp --ht
 OBSCURA_MCP_ALLOWED_ORIGINS="https://app.example.com" obscura mcp --http --host 0.0.0.0
 ```
 
+### `OBSCURA_UPLOAD_DIR`
+
+Directory the `browser_upload_file` MCP tool may read from, used when `obscura mcp` gets no `--upload-dir`. Unset (the default) disables the tool. Paths outside this directory, including through `..` or symlinks, are refused.
+
+```bash
+OBSCURA_UPLOAD_DIR=/srv/agent-uploads obscura mcp
+```
+
 ## Logging
 
 ### `RUST_LOG`
