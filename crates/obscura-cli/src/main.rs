@@ -181,6 +181,11 @@ enum Command {
 
         #[arg(long)]
         user_agent: Option<String>,
+
+        /// Directory `browser_upload_file` may read from (falls back to
+        /// OBSCURA_UPLOAD_DIR). Uploads are disabled when neither is set.
+        #[arg(long)]
+        upload_dir: Option<std::path::PathBuf>,
     },
 
 }
@@ -388,12 +393,19 @@ async fn main() -> anyhow::Result<()> {
         Some(Command::Scrape { urls, eval, concurrency, format, timeout, quiet }) => {
             run_parallel_scrape(urls, eval, concurrency.get(), &format, timeout, quiet, global_proxy, stealth).await?;
         }
-        Some(Command::Mcp { http, host, port, proxy, user_agent }) => {
+        Some(Command::Mcp { http, host, port, proxy, user_agent, upload_dir }) => {
             let mcp_proxy = merge_proxy(global_proxy.clone(), proxy);
+            let files = obscura_mcp::FileAccess {
+                upload_dir: upload_dir.or_else(|| {
+                    std::env::var_os("OBSCURA_UPLOAD_DIR")
+                        .filter(|v| !v.is_empty())
+                        .map(std::path::PathBuf::from)
+                }),
+            };
             if http {
-                obscura_mcp::http::run(host, port, mcp_proxy, user_agent, stealth).await?;
+                obscura_mcp::http::run(host, port, mcp_proxy, user_agent, stealth, files).await?;
             } else {
-                obscura_mcp::run(mcp_proxy, user_agent, stealth).await?;
+                obscura_mcp::run(mcp_proxy, user_agent, stealth, files).await?;
             }
         }
         None => {
