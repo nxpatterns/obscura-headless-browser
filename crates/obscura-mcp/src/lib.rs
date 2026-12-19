@@ -6,9 +6,11 @@
 pub mod http;
 
 use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
+use obscura_browser::file_input::{encode_base64, guess_mime};
 use obscura_browser::{BrowserContext, Page};
 use obscura_dom::NodeId;
 use serde::{Deserialize, Serialize};
@@ -20,6 +22,16 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 /// keeps a single tool call from burning a window's worth of tokens.
 /// Override via tool args.
 const DEFAULT_TEXT_LIMIT: usize = 4000;
+
+/// Local filesystem access granted to MCP tools. Everything is off unless the
+/// operator opts in: a page can steer the agent (prompt injection), so a tool
+/// that reads arbitrary local paths would let any website exfiltrate files.
+#[derive(Clone, Debug, Default)]
+pub struct FileAccess {
+    /// Root directory `browser_upload_file` may read from. `None` disables
+    /// the tool.
+    pub upload_dir: Option<PathBuf>,
+}
 
 #[derive(Deserialize)]
 struct RpcMessage {
@@ -75,6 +87,7 @@ pub struct BrowserState {
     /// table is wiped on every navigation / tab switch and refilled on
     /// the next snapshot call.
     interactive_refs: HashMap<String, NodeId>,
+    files: FileAccess,
 }
 
 impl BrowserState {
@@ -87,7 +100,14 @@ impl BrowserState {
             user_agent,
             console_messages: Vec::new(),
             interactive_refs: HashMap::new(),
+            files: FileAccess::default(),
         }
+    }
+
+    /// Set the directories file tools may touch (see `FileAccess`).
+    pub fn with_file_access(mut self, files: FileAccess) -> Self {
+        self.files = files;
+        self
     }
 
     /// Make sure there is at least one tab and return a &mut to the
@@ -170,13 +190,13 @@ pub(crate) async fn dispatch(method: &str, id: Value, params: &Value, state: &mu
     }
 }
 
-pub async fn run(proxy: Option<String>, user_agent: Option<String>, stealth: bool) -> Result<()> {
+pub async fn run(proxy: Option<String>, user_agent: Option<String>, stealth: bool, files: FileAccess) -> Result<()> {
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
     let mut reader = BufReader::new(stdin);
     let mut writer = stdout;
 
-    let mut state = BrowserState::new(proxy, user_agent, stealth);
+    let mut state = BrowserState::new(proxy, user_agent, stealth).with_file_access(files);
 
     loop {
         // MCP stdio transport: newline-delimited JSON (one message per line)
@@ -597,6 +617,24 @@ fn handle_tools_list(id: Value) -> RpcResponse {
                     },
                     "required": ["state"]
                 }
+            },
+            {
+                "name": "browser_upload_file",
+                "description": "Attach local files to an <input type=file>, like a user picking them in the file dialog (fires input + change). Pass `ref` (preferred) OR `selector`, and `paths`: absolute paths inside the directory the server was started with (--upload-dir / OBSCURA_UPLOAD_DIR). Disabled when no upload directory is configured. More than one path requires the input's `multiple` attribute.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "ref": { "type": "string" },
+                        "selector": { "type": "string" },
+                        "paths": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "minItems": 1,
+                            "description": "Absolute paths of the files to attach"
+                        }
+                    },
+                    "required": ["paths"]
+                }
             }
         ]
     }))
@@ -647,6 +685,7 @@ async fn handle_tool_call(id: Value, params: &Value, state: &mut BrowserState) -
         "browser_search" => tool_search(args, state),
         "browser_storage_state" => tool_storage_state(state),
         "browser_set_storage_state" => tool_set_storage_state(args, state),
+        "browser_upload_file" => tool_upload_file(args, state).await,
         _ => Err(format!("Unknown tool: {name}")),
     };
 
@@ -785,6 +824,110 @@ fn tool_fill(args: &Value, state: &mut BrowserState) -> Result<String, String> {
     } else {
         Ok(format!("Filled '{selector}' with value"))
     }
+}
+
+/// Resolve an agent-supplied path against the upload root. The path must be
+/// absolute and free of `..`; after canonicalization (which follows symlinks)
+/// it must still be a regular file under the canonical root, so neither a
+/// `..` trick nor a symlink inside the root can reach a file outside it.
+fn resolve_upload_path(root: &Path, raw: &str) -> Result<PathBuf, String> {
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return Err(format!("Path must be absolute: {raw}"));
+    }
+    if path.components().any(|c| c == Component::ParentDir) {
+        return Err(format!("Path must not contain '..': {raw}"));
+    }
+    let root = root.canonicalize().map_err(|e| {
+        format!("Upload directory '{}' is not accessible: {e}", root.display())
+    })?;
+    let resolved = path.canonicalize().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => format!("File not found: {raw}"),
+        _ => format!("Cannot access '{raw}': {e}"),
+    })?;
+    if !resolved.starts_with(&root) {
+        return Err(format!(
+            "Path is outside the upload directory '{}': {raw}",
+            root.display()
+        ));
+    }
+    if !resolved.is_file() {
+        return Err(format!("Not a regular file: {raw}"));
+    }
+    Ok(resolved)
+}
+
+async fn tool_upload_file(args: &Value, state: &mut BrowserState) -> Result<String, String> {
+    let root = state.files.upload_dir.clone().ok_or(
+        "browser_upload_file is disabled: start `obscura mcp` with --upload-dir <dir> \
+         (or set OBSCURA_UPLOAD_DIR) to allow uploads from that directory",
+    )?;
+    let selector = resolve_target(args, state)?;
+    let raw_paths = args.get("paths").and_then(Value::as_array)
+        .ok_or("Missing paths parameter (array of absolute file paths)")?;
+    if raw_paths.is_empty() {
+        return Err("paths must contain at least one file".to_string());
+    }
+
+    // Validate and read every file before touching the page, so a bad path
+    // leaves the input unchanged.
+    let mut specs = Vec::with_capacity(raw_paths.len());
+    let mut summary = Vec::with_capacity(raw_paths.len());
+    for v in raw_paths {
+        let raw = v.as_str().ok_or("paths must be strings")?;
+        let path = resolve_upload_path(&root, raw)?;
+        let bytes = std::fs::read(&path).map_err(|e| format!("Cannot read '{raw}': {e}"))?;
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+        let mime = guess_mime(&name);
+        summary.push(format!("- {name} ({} bytes, {mime})", bytes.len()));
+        specs.push(json!({ "name": name, "type": mime, "b64": encode_base64(&bytes) }));
+    }
+
+    let js = format!(
+        r#"(function(){{
+            var el = document.querySelector({sel});
+            if (!el) return "error:not_found";
+            var tag = String(el.tagName || "").toLowerCase();
+            var type = String(el.getAttribute("type") || "").toLowerCase();
+            if (tag !== "input" || type !== "file") return "error:not_file_input:" + tag + (type ? "[type=" + type + "]" : "");
+            var specs = {specs};
+            if (specs.length > 1 && !el.hasAttribute("multiple")) return "error:not_multiple";
+            if (typeof globalThis.__obscura_setInputFiles !== "function") return "error:unsupported";
+            globalThis.__obscura_setInputFiles(el, specs);
+            return "ok";
+        }})()"#,
+        sel = serde_json::to_string(&selector).unwrap(),
+        specs = serde_json::to_string(&specs).unwrap()
+    );
+
+    let result = state.page_mut().evaluate(&js);
+    match result.as_str() {
+        Some("ok") => {}
+        Some("error:not_found") => return Err(format!("Element not found: {selector}")),
+        Some("error:not_multiple") => {
+            return Err(format!(
+                "'{selector}' accepts a single file (no `multiple` attribute), got {}",
+                specs.len()
+            ))
+        }
+        Some(s) if s.starts_with("error:not_file_input:") => {
+            return Err(format!(
+                "'{selector}' is <{}>, not <input type=file>",
+                &s["error:not_file_input:".len()..]
+            ))
+        }
+        _ => return Err(format!("Could not set files on '{selector}' (invalid selector?)")),
+    }
+
+    // Let async work in the page's change handler (FileReader, file.text(),
+    // previews, upload fetches) run before the agent inspects the page.
+    state.page_mut().settle(500).await;
+    state.interactive_refs.clear();
+    Ok(format!(
+        "Attached {} file(s) to '{selector}':\n{}",
+        summary.len(),
+        summary.join("\n")
+    ))
 }
 
 fn tool_type(args: &Value, state: &mut BrowserState) -> Result<String, String> {
