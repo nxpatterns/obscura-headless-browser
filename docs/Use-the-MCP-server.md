@@ -39,6 +39,18 @@ OBSCURA_MCP_ALLOWED_ORIGINS="https://app.example.com" obscura mcp --http --host 
 
 When you expose the HTTP transport beyond loopback, set the allowlist and put it behind a reverse proxy or network isolation that enforces auth.
 
+### Local file access
+
+Tools that read local files are off by default. The agent driving the server reads untrusted pages, and a page can try to talk it into attaching `~/.ssh/id_rsa` to a form. `browser_upload_file` only works when the server is started with an upload directory, and only for regular files inside it:
+
+```bash
+obscura mcp --upload-dir ~/agent-uploads
+# or
+OBSCURA_UPLOAD_DIR=~/agent-uploads obscura mcp
+```
+
+Paths must be absolute and must not contain `..`. Each path is canonicalized (symlinks resolved) and refused if the result is outside the upload directory.
+
 ## Tools exposed
 
 The server keeps a live browser session, so tools operate on the current page rather than taking a URL each call. Navigate first, then read or act.
@@ -57,6 +69,29 @@ Read the page:
 Interact:
 
 - `browser_click`, `browser_fill`, `browser_fill_form`, `browser_type`, `browser_press_key`, `browser_select_option`, `browser_scroll`
+- `browser_upload_file`: attach files to an `<input type=file>` (needs `--upload-dir`, see [Local file access](#local-file-access)).
+
+Example `tools/call` arguments for `browser_upload_file`:
+
+```json
+{
+  "name": "browser_upload_file",
+  "arguments": {
+    "selector": "input[name=attachments]",
+    "paths": ["/home/me/agent-uploads/report.pdf", "/home/me/agent-uploads/photo.jpg"]
+  }
+}
+```
+
+The files become real `File` objects in the input's `FileList`, and the page receives trusted `input` and `change` events, as with a user selection. Pass `ref` from `browser_snapshot` instead of `selector` if you have one. More than one path requires the input's `multiple` attribute. The result lists each file's name, size, and MIME type:
+
+```
+Attached 2 file(s) to 'input[name=attachments]':
+- report.pdf (48213 bytes, application/pdf)
+- photo.jpg (102400 bytes, image/jpeg)
+```
+
+CDP clients already have uploads through `DOM.setFileInputFiles`: Playwright `locator.setInputFiles()` and Puppeteer `elementHandle.uploadFile()` work against `obscura serve`. That path reads the paths the client sends and is not restricted by `--upload-dir`.
 
 Wait and run JS:
 

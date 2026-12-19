@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
-use crate::{dispatch, BrowserState};
+use crate::{dispatch, BrowserState, FileAccess};
 
 /// Hard cap on a single MCP request body. The client-supplied `Content-Length`
 /// is used to pre-size the read buffer; without a ceiling a request advertising
@@ -61,12 +61,12 @@ fn cors_header(origin: Option<&str>, allowlist: Option<&str>) -> String {
 /// Connections are handled sequentially on the current thread — the browser
 /// session (including the V8 runtime) is single-threaded and `!Send`, so we
 /// never need to move state across threads.
-pub async fn run(host: String, port: u16, proxy: Option<String>, user_agent: Option<String>, stealth: bool) -> Result<()> {
+pub async fn run(host: String, port: u16, proxy: Option<String>, user_agent: Option<String>, stealth: bool, files: FileAccess) -> Result<()> {
     let addr: std::net::SocketAddr = format!("{}:{}", host, port).parse()?;
     let listener = TcpListener::bind(&addr).await?;
     tracing::info!("MCP HTTP server on http://{}:{}/mcp", host, port);
 
-    let mut state = BrowserState::new(proxy, user_agent, stealth);
+    let mut state = BrowserState::new(proxy, user_agent, stealth).with_file_access(files);
     let allowed_origins = allowed_origins_env();
 
     loop {
